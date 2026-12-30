@@ -1,0 +1,47 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "cwen": {
+      "name": "cwen — Qwen4 35B-A3B TH (Colab L4 256K)",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "http://127.0.0.1:8081/v1",
+        "apiKey": "colab-local"
+      },
+      "models": {
+        "qwen4-35b-a3b-th": {
+          "name": "Qwen4 35B-A3B TH (256K)",
+          "reasoning": true,
+          "interleaved": "reasoning_content",
+          "limit": {
+            "context": 262144,
+            "output": 65536
+          },
+          "variants": {
+            "off": {
+              "chat_template_kwargs": {
+                "reasoning_effort": "off"
+              }
+            },
+            "low": {
+              "chat_template_kwargs": {
+                "reasoning_effort": "low"
+              }
+            },
+            "high": {
+              "chat_template_kwargs": {
+                "reasoning_effort": "high"
+              }
+            },
+            "xhigh": {
+              "chat_template_kwargs": {
+                "reasoning_effort": "xhigh"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "model": "cwen/qwen4-35b-a3b-th"
+}

@@ -1,0 +1,10 @@
+[project]
+name = "cwen"
+version = "2.0.0"
+description = "cwen — Qwen4-35B-A3B-TH (llama.cpp CUDA) on Google Colab (L4/T4)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "google-colab-cli>=0.8.1",
+    "openai>=1.50.0",
+]
