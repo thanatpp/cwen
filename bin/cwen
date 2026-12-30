@@ -44,14 +44,36 @@ find_qwen4ctl_script() {
 
 QWEN4CTL_LOCAL="$(find_qwen4ctl_script || true)"
 
+find_assets_dir() {
+  local candidate
+  for candidate in \
+    "${PROJECT_ROOT}/assets" \
+    "${SCRIPT_DIR}/assets" \
+    "${HOME}/.local/share/cwen/assets"; do
+    if [[ -d "${candidate}" ]]; then
+      printf '%s' "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ASSETS_DIR="$(find_assets_dir || true)"
+
 find_python_bin() {
-  if [[ -x "${PROJECT_ROOT}/.venv/bin/python" ]]; then
-    printf '%s' "${PROJECT_ROOT}/.venv/bin/python"
-  elif command -v python3 >/dev/null 2>&1; then
-    command -v python3
-  else
-    return 1
-  fi
+  local cand
+  for cand in \
+    "${PROJECT_ROOT}/.venv/bin/python" \
+    "$(command -v python3 2>/dev/null || true)" \
+    "/opt/homebrew/bin/python3" \
+    "/usr/local/bin/python3" \
+    "/usr/bin/python3"; do
+    if [[ -n "${cand}" && -x "${cand}" ]] && "${cand}" -c 'import sys' >/dev/null 2>&1; then
+      printf '%s' "${cand}"
+      return 0
+    fi
+  done
+  return 1
 }
 
 find_colab_bin() {
@@ -88,7 +110,8 @@ ENV_QUANT="auto"
 ENV_CTX=""
 ENV_EFFORT=""
 ENV_FAST="0"
-ENV_NO_MTP="0"
+ENV_SPEC="auto"
+ENV_SPEC_N_MAX=""
 ENV_KV_TYPE=""
 ENV_NO_WARM_NGRAM="0"
 ENV_PUBLIC="0"
@@ -133,7 +156,7 @@ load_dotenv_safe() {
   [[ -n "${env_file}" && -f "${env_file}" ]] || return 0
 
   local line key val
-  local legacy_kv_q8="0" legacy_kv_q4="0"
+  local legacy_kv_q8="0" legacy_kv_q4="0" legacy_no_mtp="0" spec_set="0"
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line%$'\r'}"
     line="$(trim_ws "${line}")"
@@ -151,7 +174,9 @@ load_dotenv_safe() {
       CWEN_CTX|COLAB_AI_CTX)                     ENV_CTX="${val}" ;;
       CWEN_EFFORT|COLAB_AI_EFFORT)               ENV_EFFORT="${val}" ;;
       CWEN_FAST|COLAB_AI_FAST)                   ENV_FAST="${val}" ;;
-      CWEN_NO_MTP|COLAB_AI_NO_MTP)               ENV_NO_MTP="${val}" ;;
+      CWEN_SPEC|COLAB_AI_SPEC)                   ENV_SPEC="${val}"; spec_set="1" ;;
+      CWEN_SPEC_N_MAX|COLAB_AI_SPEC_N_MAX)       ENV_SPEC_N_MAX="${val}" ;;
+      CWEN_NO_MTP|COLAB_AI_NO_MTP)               legacy_no_mtp="${val}" ;;
       CWEN_KV_Q8|COLAB_AI_KV_Q8)                 legacy_kv_q8="${val}" ;;
       CWEN_KV_Q4|COLAB_AI_KV_Q4)                 legacy_kv_q4="${val}" ;;
       CWEN_KV_TYPE|COLAB_AI_KV_TYPE)             ENV_KV_TYPE="${val}" ;;
@@ -168,6 +193,9 @@ load_dotenv_safe() {
     esac
   done < "${env_file}"
 
+  if [[ "${spec_set}" == "0" && "${legacy_no_mtp}" == "1" ]]; then
+    ENV_SPEC="off"
+  fi
   if [[ -z "${ENV_KV_TYPE}" ]]; then
     if [[ "${legacy_kv_q4}" == "1" ]]; then
       ENV_KV_TYPE="q4_0"
@@ -259,6 +287,7 @@ load_session_env() {
   SES_MODEL="${MODEL_REPO}"
   SES_QUANT="auto"
   SES_CTX=""
+  SES_SPEC="auto"
   SES_PORT="${ENV_PORT}"
   SES_API_KEY=""
   SES_PUBLIC_URL=""
@@ -279,7 +308,8 @@ save_session_env() {
 SES_GPU=$(printf '%q' "${SES_GPU}")
 SES_MODEL=$(printf '%q' "${SES_MODEL}")
 SES_QUANT=$(printf '%q' "${SES_QUANT}")
-SES_CTX=$(printf '%q' "${SES_CTX}")
+SES_CTX=$(printf '%q' "${SES_CTX:-}")
+SES_SPEC=$(printf '%q' "${SES_SPEC:-auto}")
 SES_PORT=$(printf '%q' "${SES_PORT}")
 SES_API_KEY=$(printf '%q' "${SES_API_KEY}")
 SES_PUBLIC_URL=$(printf '%q' "${SES_PUBLIC_URL}")
@@ -342,6 +372,7 @@ keymap = {
     "RT_API_KEY": "__REMOTE_API_KEY__",
     "RT_QUANT": "__REMOTE_QUANT__",
     "RT_CTX_SIZE": "__REMOTE_CTX__",
+    "RT_SPEC": "__REMOTE_SPEC__",
 }
 if rfile.exists():
     for line in rfile.read_text(encoding="utf-8").splitlines():
@@ -357,16 +388,18 @@ PY
   out="$("${COLAB_BIN}" exec -s "${session}" -f "${tmp_py}" 2>/dev/null || true)"
   rm -f "${tmp_py}"
 
-  local pub_url rkey rquant rctx
+  local pub_url rkey rquant rctx rspec
   pub_url="$(printf '%s\n' "${out}" | sed -n 's/^__PUBLIC_URL__=//p' | head -n 1 | tr -d '\r')"
   rkey="$(printf '%s\n' "${out}" | sed -n 's/^__REMOTE_API_KEY__=//p' | head -n 1 | tr -d '\r')"
   rquant="$(printf '%s\n' "${out}" | sed -n 's/^__REMOTE_QUANT__=//p' | head -n 1 | tr -d '\r')"
   rctx="$(printf '%s\n' "${out}" | sed -n 's/^__REMOTE_CTX__=//p' | head -n 1 | tr -d '\r')"
+  rspec="$(printf '%s\n' "${out}" | sed -n 's/^__REMOTE_SPEC__=//p' | head -n 1 | tr -d '\r')"
 
   [[ -n "${pub_url}" ]] && SES_PUBLIC_URL="${pub_url}"
   [[ -n "${rkey}" ]] && SES_API_KEY="${rkey}"
   [[ -n "${rquant}" ]] && SES_QUANT="${rquant}"
   [[ -n "${rctx}" ]] && SES_CTX="${rctx}"
+  [[ -n "${rspec}" ]] && SES_SPEC="${rspec}"
   save_session_env "${session}"
 }
 
@@ -425,6 +458,101 @@ start_ssh_tunnel() {
   return 0
 }
 
+normalize_base_url() {
+  local u="$1"
+  u="${u%/}"
+  u="${u%/v1}"
+  u="${u%/}"
+  printf '%s' "${u}"
+}
+
+default_shell_profile() {
+  if [[ "${SHELL##*/}" == "zsh" ]]; then
+    printf '%s/.zshrc' "${ZDOTDIR:-$HOME}"
+  else
+    printf '%s/.bashrc' "${HOME}"
+  fi
+}
+
+profile_has_var() {
+  local profile="$1" name="$2"
+  [[ -f "${profile}" ]] && grep -qE '(^|[[:space:]])(export[[:space:]]+)?'"${name}"'=' "${profile}"
+}
+
+persist_cwen_env_to_profile() {
+  [[ -t 0 ]] || return 0
+  [[ -n "${CLIENT_BASE_URL:-}" && -n "${CLIENT_API_KEY:-}" ]] || return 0
+  local profile_input profile default_rc have_base="0" have_key="0"
+  default_rc="$(default_shell_profile)"
+  printf '  Shell profile to write CWEN_* into [%s]: ' "${default_rc}" >&2
+  read -r profile_input || true
+  profile="${profile_input:-$default_rc}"
+  profile="${profile/#\~/$HOME}"
+  profile_has_var "${profile}" CWEN_BASE_URL && have_base="1"
+  profile_has_var "${profile}" CWEN_API_KEY && have_key="1"
+  if [[ "${have_base}" == "1" && "${have_key}" == "1" ]]; then
+    info "CWEN_BASE_URL and CWEN_API_KEY already set in ${profile}"
+    return 0
+  fi
+  mkdir -p "$(dirname "${profile}")"
+  touch "${profile}"
+  {
+    echo ""
+    echo "# cwen endpoint (added by cwen install opencode)"
+    [[ "${have_base}" == "1" ]] || printf 'export CWEN_BASE_URL=%q\n' "${CLIENT_BASE_URL}"
+    [[ "${have_key}" == "1" ]] || printf 'export CWEN_API_KEY=%q\n' "${CLIENT_API_KEY}"
+  } >> "${profile}"
+  info "Wrote missing CWEN_* vars to ${profile}."
+  export CWEN_BASE_URL="${CLIENT_BASE_URL}" CWEN_API_KEY="${CLIENT_API_KEY}"
+}
+
+resolve_client_credentials() {
+  local session="$1"
+  local interactive_ok="${2:-0}"
+  CLIENT_BASE_URL=""
+  CLIENT_API_KEY=""
+  CLIENT_CTX="262144"
+  CLIENT_MODEL="${SERVED_MODEL_NAME}"
+  CLIENT_FROM_SESSION="0"
+
+  if [[ -n "${CWEN_BASE_URL:-}" ]]; then
+    CLIENT_BASE_URL="$(normalize_base_url "${CWEN_BASE_URL}")"
+    CLIENT_API_KEY="${CWEN_API_KEY:-colab-local}"
+    CLIENT_CTX="${CWEN_CTX:-262144}"
+    CLIENT_MODEL="${CWEN_MODEL:-${SERVED_MODEL_NAME}}"
+    CLIENT_FROM_SESSION="0"
+    return 0
+  fi
+
+  load_session_env "${session}"
+  local base_url=""
+  if base_url="$(resolve_active_base_url "${session}")"; then
+    CLIENT_BASE_URL="$(normalize_base_url "${base_url}")"
+    CLIENT_API_KEY="${SES_API_KEY:-colab-local}"
+    CLIENT_CTX="${SES_CTX:-262144}"
+    CLIENT_MODEL="${SES_SERVED_NAME:-${SERVED_MODEL_NAME}}"
+    CLIENT_FROM_SESSION="1"
+    return 0
+  fi
+
+  if [[ "${interactive_ok}" == "1" && -t 0 ]]; then
+    local url_in="" key_in=""
+    printf '  cwen / Colab URL [http://127.0.0.1:%s]: ' "${ENV_PORT}" >&2
+    read -r url_in || true
+    url_in="${url_in:-http://127.0.0.1:${ENV_PORT}}"
+    printf '  API Key [colab-local]: ' >&2
+    read -r key_in || true
+    CLIENT_BASE_URL="$(normalize_base_url "${url_in}")"
+    CLIENT_API_KEY="${key_in:-colab-local}"
+    CLIENT_CTX="262144"
+    CLIENT_MODEL="${SERVED_MODEL_NAME}"
+    CLIENT_FROM_SESSION="0"
+    return 0
+  fi
+
+  return 1
+}
+
 # ---------------------------------------------------------------------------
 # Subcommands
 # ---------------------------------------------------------------------------
@@ -436,20 +564,24 @@ cwen v${VERSION} (Qwen in Colab) — รัน ${MODEL_REPO} (llama.cpp CUDA) �
   cwen <command> [options]
 
 คำสั่งหลัก:
-  install                          ติดตั้ง cwen ลง ~/.local/bin/cwen
+  install [cli|opencode]           ติดตั้ง cwen ลง ~/.local/bin/cwen หรือ merge provider เข้า OpenCode config
   check                            ตรวจ google-colab-cli, SSH key (Ed25519) และบัญชี Colab
   up [options]                     สร้าง Colab VM -> โหลดโมเดล -> เปิด llama-server -> tunnel/public
     -s, --session NAME             ชื่อ session (ค่าเริ่มต้น: ${ENV_SESSION})
     --gpu L4|T4|A100|G4|H100       เลือก GPU (ค่าเริ่มต้น: ${ENV_GPU})
     --quant Q                      auto | IQ2_S | Q2_K_XL | IQ3_XXS | IQ3_S (auto: L4->IQ3_XXS, T4->IQ2_S)
-    --fast                         โหมด tok/s สูงสุด (IQ2_S + MTP + -fa on + effort=low)
-    --ctx N                        context size (auto: L4->32768, T4->8192)
+    --fast                         โหมด tok/s สูงสุด (IQ2_S + -fa on + effort=low)
+    --ctx N                        context size (auto: L4->262144, T4->8192)
     --effort LEVEL                 high | xhigh | low | off
     --kv-q8                        บีบ KV cache เป็น q8_0 เพื่อประหยัด VRAM
-    --kv-q4                        บีบ KV cache เป็น q4_0 (แนะนำสำหรับ 256K–500K บน L4)
+    --kv-q4                        บีบ KV cache เป็น q4_0 (แนะนำสำหรับ 384K–500K บน L4)
     --kv-type TYPE                 กำหนด KV cache dtype: auto | f16 | q8_0 | q4_0
     --no-warm-ngram                ข้ามการอุ่น n-gram Shard 2 ขึ้น RAM page cache บน L4
-    --no-mtp                       ปิด MTP speculative decoding (ค่าเริ่มต้น: เปิดเพื่อเร่ง tok/s)
+    --spec MODE                    speculative decoding: auto | dflash2 | mtp | off (auto: L4->dflash2 k=7, T4->mtp k=3)
+    --spec-n-max N                 จำนวน draft token สูงสุด (1..16; ค่าเริ่มต้น: dflash2=7, mtp=3)
+    --dflash2                      ชอร์ตคัตของ --spec dflash2
+    --mtp                          ชอร์ตคัตของ --spec mtp
+    --no-mtp | --no-spec           ปิด speculative decoding (--spec off)
     --port PORT                    local port (ค่าเริ่มต้น: ${ENV_PORT})
     --public                       เปิด Cloudflare Quick Tunnel HTTPS URL (+ สุ่ม API key อัตโนมัติ)
     --no-auth                      ไม่ตั้ง API key (ไม่แนะนำเมื่อเปิด --public)
@@ -464,9 +596,10 @@ cwen v${VERSION} (Qwen in Colab) — รัน ${MODEL_REPO} (llama.cpp CUDA) �
   connect <URL> [API_KEY] [-s NAME] [--ctx N] [--gpu LABEL] [--skip-check]
                                    เชื่อมต่อ server ที่เปิดจาก Colab Web UI Notebook เข้ากับ CLI ในเครื่อง
   disconnect [-s NAME]             alias ของ 'down --local'
+  run <claude|opencode> [ARGS...]  alias เปิด Claude Code / OpenCode (เหมือน 'cwen claude|opencode')
   claude [-s NAME] [--print-env] [-- ARGS...]
                                    เปิด Claude Code ต่อตรงเข้า native /v1/messages ของ llama-server
-  opencode [-s NAME] [-- ARGS...]  สร้าง config และเปิด OpenCode เชื่อมเข้า endpoint ปัจจุบัน
+  opencode [-s NAME] [-- ARGS...]  เปิด OpenCode เชื่อมเข้า endpoint ปัจจุบัน (env-var หรือ session config)
   public <start|stop|status|url> [-s NAME]
                                    เปิด/ปิด/ดู Public URL (Cloudflare) บน VM ที่เปิดอยู่
   tunnel <start|stop|status> [-s NAME] [--ssh-key PATH]
@@ -488,7 +621,123 @@ cwen v${VERSION} (Qwen in Colab) — รัน ${MODEL_REPO} (llama.cpp CUDA) �
 EOF
 }
 
+cmd_install_opencode() {
+  local session="${ENV_SESSION}"
+  local target_cfg="${HOME}/.config/opencode/opencode.json"
+  local no_profile="0"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -s|--session) session="${2:-}"; shift 2 ;;
+      --config)     target_cfg="${2:-}"; shift 2 ;;
+      --no-profile) no_profile="1"; shift ;;
+      -h|--help)    cmd_help; exit 0 ;;
+      *) die "Unknown 'install opencode' option: $1" ;;
+    esac
+  done
+
+  [[ -n "${PYTHON_BIN}" ]] || die "Python 3 is required for 'cwen install opencode'."
+
+  local resolved="0"
+  if resolve_client_credentials "${session}" "1"; then
+    resolved="1"
+  else
+    CLIENT_BASE_URL=""
+    CLIENT_API_KEY=""
+    CLIENT_CTX="262144"
+    CLIENT_MODEL="${SERVED_MODEL_NAME}"
+  fi
+
+  local out
+  out="$(OC_TARGET="${target_cfg}" OC_MODEL="${CLIENT_MODEL}" OC_CTX="${CLIENT_CTX}" "${PYTHON_BIN}" - <<'PY'
+import json
+import os
+import shutil
+from pathlib import Path
+
+target = Path(os.environ["OC_TARGET"]).expanduser()
+model = os.environ["OC_MODEL"]
+ctx = int(os.environ.get("OC_CTX") or 262144)
+
+target.parent.mkdir(parents=True, exist_ok=True)
+backup_path = None
+cfg = {}
+if target.exists():
+    backup_path = target.with_name(target.name + ".bak")
+    shutil.copy2(target, backup_path)
+    raw = target.read_text(encoding="utf-8").strip()
+    if raw:
+        cfg = json.loads(raw)
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"Existing config {target} must be a JSON object.")
+
+prev_model = cfg.get("model")
+cfg.setdefault("$schema", "https://opencode.ai/config.json")
+providers = cfg.get("provider")
+if not isinstance(providers, dict):
+    providers = {}
+    cfg["provider"] = providers
+
+providers["cwen"] = {
+    "name": f"cwen — Qwen4 35B-A3B TH (Colab {ctx // 1024}K)",
+    "npm": "@ai-sdk/openai-compatible",
+    "options": {
+        "baseURL": "{env:CWEN_BASE_URL}/v1",
+        "apiKey": "{env:CWEN_API_KEY}",
+    },
+    "models": {
+        model: {
+            "name": f"Qwen4 35B-A3B TH ({ctx // 1024}K)",
+            "reasoning": True,
+            "interleaved": "reasoning_content",
+            "limit": {
+                "context": ctx,
+                "output": 65536,
+            },
+            "variants": {
+                "off": {"chat_template_kwargs": {"reasoning_effort": "off"}},
+                "low": {"chat_template_kwargs": {"reasoning_effort": "low"}},
+                "high": {"chat_template_kwargs": {"reasoning_effort": "high"}},
+                "xhigh": {"chat_template_kwargs": {"reasoning_effort": "xhigh"}},
+            },
+        }
+    },
+}
+cfg["model"] = f"cwen/{model}"
+
+target.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+print(f"model: {prev_model or '(none)'} -> {cfg['model']}")
+if backup_path:
+    print(f"backup: {backup_path}")
+PY
+)"
+  info "Merged provider 'cwen' into ${target_cfg} (uses {env:CWEN_BASE_URL}/v1 & {env:CWEN_API_KEY}; no secrets written)."
+  printf '%s\n' "${out}" | sed 's/^/[cwen]   /'
+  if [[ "${resolved}" == "0" ]]; then
+    warn "No active session or CWEN_BASE_URL found. Export CWEN_BASE_URL and CWEN_API_KEY before launching opencode."
+  elif [[ -t 0 && "${no_profile}" == "0" && -n "${CLIENT_BASE_URL}" ]]; then
+    local yn=""
+    printf '  Save CWEN_BASE_URL / CWEN_API_KEY to shell profile? [y/N] ' >&2
+    read -r yn || true
+    if [[ "${yn:-n}" =~ ^[Yy]$ ]]; then
+      persist_cwen_env_to_profile
+    fi
+  fi
+}
+
 cmd_install() {
+  case "${1:-}" in
+    opencode)
+      shift
+      cmd_install_opencode "$@"
+      return 0
+      ;;
+    ""|cli|cwen)
+      ;;
+    *)
+      die "Usage: cwen install [cli|opencode]"
+      ;;
+  esac
+
   local share_dir="${HOME}/.local/share/cwen"
   local bin_dir="${HOME}/.local/bin"
   mkdir -p "${share_dir}" "${bin_dir}"
@@ -498,6 +747,11 @@ cmd_install() {
   cp "${SELF_PATH}" "${share_dir}/cwen"
   cp "${QWEN4CTL_LOCAL}" "${share_dir}/qwen4ctl.sh"
   chmod +x "${share_dir}/cwen" "${share_dir}/qwen4ctl.sh"
+  if [[ -n "${ASSETS_DIR}" && -d "${ASSETS_DIR}" ]]; then
+    mkdir -p "${share_dir}/assets"
+    cp "${ASSETS_DIR}/claude-code-env.sh" "${ASSETS_DIR}/opencode.json" "${share_dir}/assets/"
+    chmod +x "${share_dir}/assets/claude-code-env.sh"
+  fi
   ln -sf "${share_dir}/cwen" "${bin_dir}/cwen"
 
   info "Installed cwen -> ${bin_dir}/cwen"
@@ -550,7 +804,7 @@ cmd_check() {
 
   printf 'Defaults  : session=%s, gpu=%s, quant=%s, fast=%s, public=%s, ttl=%sm\n' \
     "${ENV_SESSION}" "${ENV_GPU}" "${ENV_QUANT}" "${ENV_FAST}" "${ENV_PUBLIC}" "${ENV_TTL}"
-  printf 'Context   : ctx=%s, kv=%s, port=%s\n' "${ENV_CTX:-auto}" "${ENV_KV_TYPE:-auto}" "${ENV_PORT}"
+  printf 'Context   : ctx=%s, kv=%s, spec=%s, port=%s\n' "${ENV_CTX:-auto}" "${ENV_KV_TYPE:-auto}" "${ENV_SPEC:-auto}" "${ENV_PORT}"
 
   COLAB_BIN="$(find_colab_bin || true)"
   if [[ -n "${COLAB_BIN}" ]]; then
@@ -575,7 +829,8 @@ cmd_up() {
   local ctx_size="${ENV_CTX}"
   local effort="${ENV_EFFORT}"
   local fast_mode="${ENV_FAST}"
-  local no_mtp="${ENV_NO_MTP}"
+  local spec_mode="${ENV_SPEC:-auto}"
+  local spec_n_max="${ENV_SPEC_N_MAX:-}"
   local kv_type="${ENV_KV_TYPE}"
   local no_warm_ngram="${ENV_NO_WARM_NGRAM}"
   local public_mode="${ENV_PUBLIC}"
@@ -604,8 +859,11 @@ cmd_up() {
       --no-kv-q8)       [[ "${kv_type}" == "q8_0" ]] && kv_type=""; shift ;;
       --no-warm-ngram)  no_warm_ngram="1"; shift ;;
       --warm-ngram)     no_warm_ngram="0"; shift ;;
-      --no-mtp)         no_mtp="1"; shift ;;
-      --mtp)            no_mtp="0"; shift ;;
+      --spec)           spec_mode="${2:-}"; shift 2 ;;
+      --spec-n-max)     spec_n_max="${2:-}"; shift 2 ;;
+      --dflash2)        spec_mode="dflash2"; shift ;;
+      --no-mtp|--no-spec) spec_mode="off"; shift ;;
+      --mtp)            spec_mode="mtp"; shift ;;
       --port)           port="${2:-}"; shift 2 ;;
       --public)         public_mode="1"; shift ;;
       --no-public)      public_mode="0"; shift ;;
@@ -632,6 +890,17 @@ cmd_up() {
     auto|IQ2_S|Q2_K_XL|IQ3_XXS|IQ3_S) ;;
     *) die "Invalid --quant '${quant}'. Choose: auto | IQ2_S | Q2_K_XL | IQ3_XXS | IQ3_S" ;;
   esac
+
+  case "${spec_mode}" in
+    auto|dflash2|mtp|off) ;;
+    *) die "Invalid --spec '${spec_mode}'. Choose: auto | dflash2 | mtp | off" ;;
+  esac
+
+  if [[ -n "${spec_n_max}" ]]; then
+    if [[ ! "${spec_n_max}" =~ ^[0-9]+$ ]] || (( spec_n_max < 1 || spec_n_max > 16 )); then
+      die "Invalid --spec-n-max '${spec_n_max}'. Must be an integer between 1 and 16."
+    fi
+  fi
 
   if [[ -n "${kv_type}" ]]; then
     case "${kv_type}" in
@@ -672,6 +941,8 @@ cmd_up() {
   SES_GPU="${gpu}"
   SES_MODEL="${MODEL_REPO}"
   SES_QUANT="${quant}"
+  SES_CTX="${ctx_size}"
+  SES_SPEC="${spec_mode}"
   SES_PORT="${port}"
   SES_API_KEY="${api_key}"
   SES_PUBLIC_URL=""
@@ -683,9 +954,9 @@ cmd_up() {
   "${COLAB_BIN}" upload -s "${session}" "${QWEN4CTL_LOCAL}" /content/qwen4ctl.sh
   remote_run_argv "${session}" chmod +x /content/qwen4ctl.sh
 
-  local -a setup_cmd=(bash /content/qwen4ctl.sh setup --quant "${quant}")
+  local -a setup_cmd=(bash /content/qwen4ctl.sh setup --quant "${quant}" --spec "${spec_mode}")
   [[ -n "${hf_token}" ]] && setup_cmd+=(--hf-token "${hf_token}")
-  info "Installing llama.cpp CUDA + downloading ${MODEL_REPO} (${quant})..."
+  info "Installing llama.cpp CUDA + downloading ${MODEL_REPO} (${quant}, spec=${spec_mode})..."
   remote_run_argv "${session}" "${setup_cmd[@]}"
 
   local -a start_cmd=(
@@ -693,18 +964,15 @@ cmd_up() {
     --host 127.0.0.1
     --port "${port}"
     --timeout "${timeout}"
+    --spec "${spec_mode}"
   )
   [[ "${quant}" != "auto" ]] && start_cmd+=(--quant "${quant}")
   [[ -n "${ctx_size}" ]] && start_cmd+=(--ctx "${ctx_size}")
   [[ -n "${effort}" ]] && start_cmd+=(--effort "${effort}")
   [[ -n "${kv_type}" ]] && start_cmd+=(--kv-type "${kv_type}")
+  [[ -n "${spec_n_max}" ]] && start_cmd+=(--spec-n-max "${spec_n_max}")
   [[ "${no_warm_ngram}" == "1" ]] && start_cmd+=(--no-warm-ngram)
   [[ "${fast_mode}" == "1" ]] && start_cmd+=(--fast)
-  if [[ "${no_mtp}" == "1" ]]; then
-    start_cmd+=(--no-mtp)
-  else
-    start_cmd+=(--mtp)
-  fi
   if [[ "${public_mode}" == "1" ]]; then
     start_cmd+=(--public)
   fi
@@ -714,7 +982,7 @@ cmd_up() {
     start_cmd+=(--api-key "${api_key}")
   fi
 
-  info "Launching llama-server (gpu=${gpu}, quant=${quant}, mtp=$([[ "${no_mtp}" == "1" ]] && echo off || echo on), fast=${fast_mode}, public=${public_mode})..."
+  info "Launching llama-server (gpu=${gpu}, quant=${quant}, spec=${spec_mode}, fast=${fast_mode}, public=${public_mode})..."
   remote_run_argv "${session}" "${start_cmd[@]}"
 
   # Sync generated API key & Cloudflare Quick Tunnel URL back to local session file
@@ -736,7 +1004,7 @@ cmd_up() {
   fi
 
   printf '\n=== READY ===\n'
-  printf 'Session         : %s (llama.cpp on %s, quant=%s, ctx=%s)\n' "${session}" "${gpu}" "${SES_QUANT}" "${SES_CTX:-${ctx_size:-auto}}"
+  printf 'Session         : %s (llama.cpp on %s, quant=%s, ctx=%s, spec=%s)\n' "${session}" "${gpu}" "${SES_QUANT}" "${SES_CTX:-${ctx_size:-auto}}" "${SES_SPEC:-${spec_mode}}"
   printf 'Model           : %s\n' "${MODEL_REPO}"
   if [[ "${no_tunnel}" == "0" ]]; then
     printf 'Local OpenAI    : http://127.0.0.1:%s/v1\n' "${port}"
@@ -944,6 +1212,7 @@ PY
   SES_MODEL="${MODEL_REPO}"
   SES_QUANT="${detected_quant}"
   SES_CTX="${explicit_ctx:-${detected_ctx:-262144}}"
+  SES_SPEC="auto"
   SES_PORT="${ENV_PORT}"
   SES_API_KEY="${api_key}"
   SES_PUBLIC_URL="${url}"
@@ -977,6 +1246,7 @@ print_claude_exports() {
   printf 'export ANTHROPIC_DEFAULT_OPUS_MODEL=%q\n' "${ANTHROPIC_DEFAULT_OPUS_MODEL}"
   printf 'export ANTHROPIC_DEFAULT_SONNET_MODEL=%q\n' "${ANTHROPIC_DEFAULT_SONNET_MODEL}"
   printf 'export ANTHROPIC_DEFAULT_HAIKU_MODEL=%q\n' "${ANTHROPIC_DEFAULT_HAIKU_MODEL}"
+  printf 'export ANTHROPIC_DEFAULT_FABLE_MODEL=%q\n' "${ANTHROPIC_DEFAULT_FABLE_MODEL}"
   printf 'export CLAUDE_CODE_AUTO_COMPACT_WINDOW=%q\n' "${CLAUDE_CODE_AUTO_COMPACT_WINDOW}"
   printf 'export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=%q\n' "${CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS}"
 }
@@ -995,15 +1265,16 @@ cmd_claude() {
     esac
   done
 
-  load_session_env "${session}"
-  local base_url=""
-  if ! base_url="$(resolve_active_base_url "${session}")"; then
-    die "No active server found for session '${session}'. Run 'make up-t4' or 'make connect URL=... KEY=...' first."
+  local interactive_ok="1"
+  [[ "${print_env}" == "1" ]] && interactive_ok="0"
+  if ! resolve_client_credentials "${session}" "${interactive_ok}"; then
+    die "No active server found for session '${session}'. Run 'make up', 'make connect URL=... KEY=...', or set CWEN_BASE_URL."
   fi
 
-  local auth_token="${SES_API_KEY:-colab-local}"
-  local model="${SES_SERVED_NAME:-${SERVED_MODEL_NAME}}"
-  local ctx="${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-${SES_CTX:-262144}}"
+  local base_url="${CLIENT_BASE_URL}"
+  local auth_token="${CLIENT_API_KEY}"
+  local model="${CLIENT_MODEL}"
+  local ctx="${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-${CLIENT_CTX}}"
 
   export ANTHROPIC_BASE_URL="${base_url}"
   export ANTHROPIC_AUTH_TOKEN="${auth_token}"
@@ -1012,6 +1283,7 @@ cmd_claude() {
   export ANTHROPIC_DEFAULT_OPUS_MODEL="${model}"
   export ANTHROPIC_DEFAULT_SONNET_MODEL="${model}"
   export ANTHROPIC_DEFAULT_HAIKU_MODEL="${model}"
+  export ANTHROPIC_DEFAULT_FABLE_MODEL="${model}"
   export CLAUDE_CODE_AUTO_COMPACT_WINDOW="${ctx}"
   export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS="${CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS:-1}"
 
@@ -1045,25 +1317,25 @@ cmd_opencode() {
     esac
   done
 
-  load_session_env "${session}"
-  local base_url=""
-  if ! base_url="$(resolve_active_base_url "${session}")"; then
-    die "No active server found for session '${session}'. Run 'make up-t4' or 'make connect URL=... KEY=...' first."
+  if ! resolve_client_credentials "${session}" "1"; then
+    die "No active server found for session '${session}'. Run 'make up', 'make connect URL=... KEY=...', or set CWEN_BASE_URL."
   fi
 
-  local cfg_path
-  cfg_path="$(session_opencode_cfg "${session}")"
-  local model="${SES_SERVED_NAME:-${SERVED_MODEL_NAME}}"
-  local ctx="${SES_CTX:-262144}"
-  local api_key="${SES_API_KEY:-colab-local}"
+  local base_url="${CLIENT_BASE_URL}"
+  local api_key="${CLIENT_API_KEY}"
+  local model="${CLIENT_MODEL}"
+  local ctx="${CLIENT_CTX}"
+  local cfg_path=""
 
-  umask 077
-  OC_PATH="${cfg_path}" \
-  OC_BASE_URL="${base_url%/}/v1" \
-  OC_API_KEY="${api_key}" \
-  OC_MODEL="${model}" \
-  OC_CTX="${ctx}" \
-  "${PYTHON_BIN}" - <<'PY'
+  if [[ "${CLIENT_FROM_SESSION}" == "1" ]]; then
+    cfg_path="$(session_opencode_cfg "${session}")"
+    umask 077
+    OC_PATH="${cfg_path}" \
+    OC_BASE_URL="${base_url%/}/v1" \
+    OC_API_KEY="${api_key}" \
+    OC_MODEL="${model}" \
+    OC_CTX="${ctx}" \
+    "${PYTHON_BIN}" - <<'PY'
 import json
 import os
 from pathlib import Path
@@ -1105,8 +1377,14 @@ Path(os.environ["OC_PATH"]).write_text(
     json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
 )
 PY
-  chmod 600 "${cfg_path}"
-  umask 022
+    chmod 600 "${cfg_path}"
+    umask 022
+  else
+    [[ -n "${ASSETS_DIR}" && -f "${ASSETS_DIR}/opencode.json" ]] || die "Missing assets/opencode.json"
+    cfg_path="${ASSETS_DIR}/opencode.json"
+    export CWEN_BASE_URL="${base_url}"
+    export CWEN_API_KEY="${api_key}"
+  fi
 
   if command -v opencode >/dev/null 2>&1; then
     info "Launching OpenCode -> ${base_url%/}/v1 (model=${model}, ctx=${ctx})"
@@ -1115,9 +1393,12 @@ PY
     else
       OPENCODE_CONFIG="${cfg_path}" exec opencode
     fi
-  else
+  elif [[ "${CLIENT_FROM_SESSION}" == "1" ]]; then
     info "Config written: ${cfg_path}"
     printf 'Run: OPENCODE_CONFIG=%q opencode\n' "${cfg_path}"
+  else
+    info "Using env-var OpenCode config (no secrets written): ${cfg_path}"
+    printf 'Run: CWEN_BASE_URL=%q CWEN_API_KEY=%q OPENCODE_CONFIG=%q opencode\n' "${base_url}" "${api_key}" "${cfg_path}"
   fi
 }
 
@@ -1228,6 +1509,7 @@ cmd_status() {
   printf '=== cwen status (session=%s) ===\n' "${session}"
   printf 'Engine  : llama.cpp | GPU: %s | Quant: %s\n' "${SES_GPU:-unset}" "${SES_QUANT:-auto}"
   [[ -n "${SES_CTX:-}" ]] && printf 'Context : %s\n' "${SES_CTX}"
+  [[ -n "${SES_SPEC:-}" ]] && printf 'Spec    : %s\n' "${SES_SPEC}"
 
   local pfile tfile
   pfile="$(session_tunnel_pid "${session}")"
@@ -1461,6 +1743,13 @@ main() {
     down)              cmd_down "$@" ;;
     connect)           cmd_connect "$@" ;;
     disconnect)        cmd_down --local "$@" ;;
+    run)
+      case "${1:-}" in
+        claude)   shift; cmd_claude "$@" ;;
+        opencode) shift; cmd_opencode "$@" ;;
+        *)        die "Usage: cwen run <claude|opencode> [args...]" ;;
+      esac
+      ;;
     claude)            cmd_claude "$@" ;;
     opencode)          cmd_opencode "$@" ;;
     public)            cmd_public "$@" ;;

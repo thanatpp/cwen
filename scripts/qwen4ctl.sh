@@ -5,6 +5,9 @@ VERSION="1.0.0"
 REPO_ID="centillex/Qwen4-35B-A3B-GSQ-RCO-TH-GGUF"
 NGRAM_REL="ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
 NGRAM_EXPECTED_BYTES="21760487616"
+DFLASH2_REPO_ID="unsloth/Qwen4-35B-A3B-GGUF"
+DFLASH2_REL="MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf"
+DFLASH2_EXPECTED_BYTES="431124544"
 PINNED_LLAMA_TAG="b13800"
 PINNED_AIDOCK_TAG="v1.2.0"
 
@@ -48,7 +51,8 @@ FA_MODE="on"
 BATCH_SIZE="2048"
 UBATCH_SIZE="auto"
 THREADS="auto"
-MTP="1"
+SPEC_MODE="auto"
+SPEC_N_MAX=""
 WARM_NGRAM="auto"
 
 mkdir -p "${STATE_DIR}" "${BIN_DIR}"
@@ -62,7 +66,7 @@ err()   { printf '[qwen4ctl][ERROR] %s\n' "$*" >&2; }
 die()   { err "$*"; exit 1; }
 
 load_config() {
-  local KV_Q8=""
+  local KV_Q8="" MTP=""
   if [[ -f "${CONFIG_FILE}" ]]; then
     # shellcheck disable=SC1090
     source "${CONFIG_FILE}"
@@ -71,6 +75,12 @@ load_config() {
     case "${KV_Q8}" in
       1) KV_TYPE="q8_0" ;;
       0) KV_TYPE="f16" ;;
+    esac
+  fi
+  if [[ -z "${SPEC_MODE:-}" && -n "${MTP:-}" ]]; then
+    case "${MTP}" in
+      0) SPEC_MODE="off" ;;
+      1) SPEC_MODE="auto" ;;
     esac
   fi
   if [[ -n "${QWEN4_MODEL_DIR:-}" ]]; then
@@ -98,7 +108,8 @@ FA_MODE=$(printf '%q' "${FA_MODE}")
 BATCH_SIZE=$(printf '%q' "${BATCH_SIZE}")
 UBATCH_SIZE=$(printf '%q' "${UBATCH_SIZE}")
 THREADS=$(printf '%q' "${THREADS}")
-MTP=$(printf '%q' "${MTP}")
+SPEC_MODE=$(printf '%q' "${SPEC_MODE}")
+SPEC_N_MAX=$(printf '%q' "${SPEC_N_MAX}")
 WARM_NGRAM=$(printf '%q' "${WARM_NGRAM}")
 EOF
 }
@@ -225,14 +236,21 @@ recommend_ctx_for_vram() {
   local vram_mib="${1:-0}"
   if [[ -z "${vram_mib}" || ! "${vram_mib}" =~ ^[0-9]+$ ]]; then
     printf '8192'
-  elif (( vram_mib >= 38000 )); then
-    printf '65536'
   elif (( vram_mib >= 22000 )); then
-    printf '32768'
+    printf '262144'
   elif (( vram_mib >= 14500 )); then
     printf '8192'
   else
     printf '4096'
+  fi
+}
+
+recommend_spec_for_vram() {
+  local vram_mib="${1:-0}"
+  if [[ -n "${vram_mib}" && "${vram_mib}" =~ ^[0-9]+$ ]] && (( vram_mib >= 22000 )); then
+    printf 'dflash2'
+  else
+    printf 'mtp'
   fi
 }
 
@@ -349,6 +367,8 @@ load_runtime() {
   RT_QUANT="${QUANT}"
   RT_CTX_SIZE="${CTX_SIZE}"
   RT_EFFORT="${EFFORT}"
+  RT_SPEC="${SPEC_MODE:-auto}"
+  RT_SPEC_N_MAX="${SPEC_N_MAX:-}"
   if [[ -f "${RUNTIME_FILE}" ]]; then
     # shellcheck disable=SC1090
     source "${RUNTIME_FILE}"
@@ -417,10 +437,11 @@ PY
 }
 
 ensure_hf_file() {
-  local rel="$1"
-  local exp="$2"
-  local label="$3"
-  local token="${4:-}"
+  local repo="$1"
+  local rel="$2"
+  local exp="$3"
+  local label="$4"
+  local token="${5:-}"
   local path="${MODEL_DIR}/${rel}"
   local sz
   sz="$(file_size_bytes "${path}")"
@@ -435,7 +456,7 @@ ensure_hf_file() {
     uv_pip_install hf_transfer >/dev/null 2>&1 || true
   fi
   info "Downloading ${label}: ${rel} (~$(awk -v b="${exp}" 'BEGIN {printf "%.2f", b/1073741824}') GiB)..."
-  download_hf_file "${REPO_ID}" "${rel}" "${MODEL_DIR}" "${token}"
+  download_hf_file "${repo}" "${rel}" "${MODEL_DIR}" "${token}"
   sz="$(file_size_bytes "${path}")"
   [[ "${sz}" == "${exp}" ]] || die "${label} size mismatch: got ${sz}, expected ${exp}."
   info "${label} verified (${sz} bytes)."
@@ -650,6 +671,10 @@ qwen4ctl v${VERSION} — ตัวช่วยรัน ${REPO_ID} บน Google
   doctor                  ตรวจสอบ GPU / VRAM / RAM / Disk / driver และแนะนำ quant
   setup [options]         ติดตั้ง llama.cpp (CUDA), cloudflared และดาวน์โหลดโมเดล
     --quant Q             auto | IQ2_S | Q2_K_XL | IQ3_XXS | IQ3_S (ค่าเริ่มต้น: auto)
+    --spec MODE           auto | dflash2 | mtp | off (auto: L4->dflash2, T4->mtp)
+    --dflash2             ชอร์ตคัตของ --spec dflash2 (โหลด Q8_0 drafter ~411 MiB)
+    --mtp                 ชอร์ตคัตของ --spec mtp
+    --no-mtp | --no-spec  ชอร์ตคัตของ --spec off
     --model-dir DIR       โฟลเดอร์เก็บไฟล์โมเดล (ค่าเริ่มต้น: ${DEFAULT_MODEL_DIR})
     --hf-token TOKEN      Hugging Face token (ถ้าจำเป็น)
     --skip-model          ข้ามการดาวน์โหลดไฟล์โมเดล
@@ -657,7 +682,7 @@ qwen4ctl v${VERSION} — ตัวช่วยรัน ${REPO_ID} บน Google
     --force-build         บังคับติดตั้ง/คอมไพล์ llama.cpp ใหม่
   start [options]         เปิด llama-server แบบ background (พร้อมใช้ผ่าน Colab cell)
     --quant Q             เลือก quant ที่จะเปิด
-    --ctx N               context size (ค่าเริ่มต้น: auto ตาม VRAM)
+    --ctx N               context size (ค่าเริ่มต้น: auto — L4=262144, T4=8192)
     --port P              port (ค่าเริ่มต้น: 8081)
     --host H              bind host (ค่าเริ่มต้น: 0.0.0.0)
     --ngl N               GPU layers (ค่าเริ่มต้น: 99)
@@ -674,9 +699,12 @@ qwen4ctl v${VERSION} — ตัวช่วยรัน ${REPO_ID} บน Google
     --kv-type TYPE        กำหนด KV cache dtype: auto | f16 | q8_0 | q4_0
     --no-kv-q8            ปิดการบีบ KV cache q8_0
     --no-fa               ปิด Flash Attention (ค่าเริ่มต้น: -fa on)
-    --mtp                 เปิด Multi-Token Prediction speculative decoding (ค่าเริ่มต้น: เปิด)
-    --no-mtp              ปิด MTP speculative decoding
-    --fast                โหมดเน้น tok/s สูงสุด (ใช้ IQ2_S ถ้ามี + MTP + -fa on + effort=low)
+    --spec MODE           speculative decoding: auto | dflash2 | mtp | off (auto: L4->dflash2, T4->mtp)
+    --spec-n-max N        จำนวน draft token สูงสุด (ค่าเริ่มต้น: dflash2=7, mtp=3)
+    --dflash2             เปิด DFlash2 speculative decoding (--spec dflash2)
+    --mtp                 เปิด Multi-Token Prediction (--spec mtp)
+    --no-mtp | --no-spec  ปิด speculative decoding (--spec off)
+    --fast                โหมดเน้น tok/s สูงสุด (ใช้ IQ2_S ถ้ามี + -fa on + effort=low)
     --warm-ngram          อุ่น n-gram Shard 2 (21.76 GB) ขึ้น OS page cache ก่อนรัน (เหมาะกับ L4 RAM 53GB)
     --no-warm-ngram       ข้ามการอุ่น n-gram page cache (ค่าเริ่มต้น: auto — อุ่นเมื่อ RAM >= 36GB)
     --public              เปิด Cloudflare Quick Tunnel ออกอินเทอร์เน็ต (สร้าง API key อัตโนมัติ)
@@ -802,6 +830,16 @@ cmd_doctor() {
     printf 'Shard 2   : missing (%s)\n' "${NGRAM_REL}"
   fi
 
+  local df_path="${MODEL_DIR}/${DFLASH2_REL}"
+  if [[ -f "${df_path}" ]]; then
+    local df_sz df_ok="OK"
+    df_sz="$(file_size_bytes "${df_path}")"
+    [[ "${df_sz}" == "${DFLASH2_EXPECTED_BYTES}" ]] || df_ok="SIZE MISMATCH (expected ${DFLASH2_EXPECTED_BYTES})"
+    printf 'DFlash2   : %s (%s bytes, %s)\n' "${DFLASH2_REL}" "${df_sz}" "${df_ok}"
+  else
+    printf 'DFlash2   : missing (%s)\n' "${DFLASH2_REL}"
+  fi
+
   local q
   for q in IQ2_S Q2_K_XL IQ3_XXS IQ3_S; do
     local s1 s2
@@ -823,6 +861,7 @@ cmd_doctor() {
 cmd_setup() {
   load_config
   local opt_quant="auto"
+  local opt_spec="${SPEC_MODE:-auto}"
   local opt_model_dir="${MODEL_DIR}"
   local hf_token="${HF_TOKEN:-}"
   local skip_model="0"
@@ -832,6 +871,10 @@ cmd_setup() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --quant)       opt_quant="${2:-}"; shift 2 ;;
+      --spec)        opt_spec="${2:-}"; shift 2 ;;
+      --dflash2)     opt_spec="dflash2"; shift ;;
+      --mtp)         opt_spec="mtp"; shift ;;
+      --no-mtp|--no-spec) opt_spec="off"; shift ;;
       --model-dir)   opt_model_dir="${2:-}"; shift 2 ;;
       --hf-token)    hf_token="${2:-}"; shift 2 ;;
       --skip-model)  skip_model="1"; shift ;;
@@ -841,6 +884,11 @@ cmd_setup() {
       *) die "Unknown setup option: $1" ;;
     esac
   done
+
+  case "${opt_spec}" in
+    auto|dflash2|mtp|off) ;;
+    *) die "Invalid --spec '${opt_spec}'. Choose: auto | dflash2 | mtp | off" ;;
+  esac
 
   MODEL_DIR="${opt_model_dir}"
   if [[ "${MODEL_DIR}" == /content/drive* ]]; then
@@ -870,18 +918,27 @@ cmd_setup() {
   fi
   QUANT="${opt_quant}"
 
+  local resolved_spec="${opt_spec}"
+  if [[ "${resolved_spec}" == "auto" ]]; then
+    resolved_spec="$(recommend_spec_for_vram "${vtot}")"
+  fi
+
   mkdir -p "${MODEL_DIR}" "${BIN_DIR}"
 
-  # Disk space check (~35-38 GB total for Shard 1 + Shard 2)
+  # Disk space check (~35-38 GB total for Shard 1 + Shard 2 [+ ~0.4 GB DFlash2])
   if [[ "${skip_model}" == "0" ]]; then
     local s1_path="${MODEL_DIR}/$(quant_filename "${QUANT}")"
     local s2_path="${MODEL_DIR}/${NGRAM_REL}"
+    local df_path="${MODEL_DIR}/${DFLASH2_REL}"
     local need_bytes=0
     if [[ "$(file_size_bytes "${s1_path}")" != "$(quant_expected_bytes "${QUANT}")" ]]; then
       need_bytes=$(( need_bytes + $(quant_expected_bytes "${QUANT}") ))
     fi
     if [[ "$(file_size_bytes "${s2_path}")" != "${NGRAM_EXPECTED_BYTES}" ]]; then
       need_bytes=$(( need_bytes + NGRAM_EXPECTED_BYTES ))
+    fi
+    if [[ "${resolved_spec}" == "dflash2" && "$(file_size_bytes "${df_path}")" != "${DFLASH2_EXPECTED_BYTES}" ]]; then
+      need_bytes=$(( need_bytes + DFLASH2_EXPECTED_BYTES ))
     fi
     local need_gb=$(( (need_bytes / 1073741824) + 3 ))
     local avail_gb
@@ -914,18 +971,23 @@ cmd_setup() {
 
   # Download model files
   if [[ "${skip_model}" == "0" ]]; then
-    ensure_hf_file "$(quant_filename "${QUANT}")" "$(quant_expected_bytes "${QUANT}")" "Shard 1 (${QUANT})" "${hf_token}"
-    ensure_hf_file "${NGRAM_REL}" "${NGRAM_EXPECTED_BYTES}" "Shard 2 (n-gram Q8_0)" "${hf_token}"
+    ensure_hf_file "${REPO_ID}" "$(quant_filename "${QUANT}")" "$(quant_expected_bytes "${QUANT}")" "Shard 1 (${QUANT})" "${hf_token}"
+    ensure_hf_file "${REPO_ID}" "${NGRAM_REL}" "${NGRAM_EXPECTED_BYTES}" "Shard 2 (n-gram Q8_0)" "${hf_token}"
 
     ensure_shard2_symlink "${QUANT}" "${MODEL_DIR}"
     info "Linked Shard 2 -> $(quant_shard2_linkname "${QUANT}")"
+
+    if [[ "${resolved_spec}" == "dflash2" ]]; then
+      ensure_hf_file "${DFLASH2_REPO_ID}" "${DFLASH2_REL}" "${DFLASH2_EXPECTED_BYTES}" "DFlash2 drafter (Q8_0)" "${hf_token}"
+    fi
   fi
 
   if [[ -z "${CTX_SIZE}" ]]; then
     CTX_SIZE="$(recommend_ctx_for_vram "${vtot}")"
   fi
+  SPEC_MODE="${opt_spec}"
   save_config
-  info "Setup complete! Default quant=${QUANT}, ctx=${CTX_SIZE}, model_dir=${MODEL_DIR}"
+  info "Setup complete! Default quant=${QUANT}, ctx=${CTX_SIZE}, spec=${opt_spec}, model_dir=${MODEL_DIR}"
   info "Start server with: qwen4ctl start   (or add --public for Cloudflare HTTPS URL)"
 }
 
@@ -1028,12 +1090,13 @@ cmd_start() {
   local opt_batch="${BATCH_SIZE}"
   local opt_ubatch="${UBATCH_SIZE}"
   local opt_threads="${THREADS}"
-  local opt_mtp="${MTP}"
+  local opt_spec="${SPEC_MODE:-auto}"
+  local opt_spec_n_max="${SPEC_N_MAX:-}"
   local opt_warm_ngram="${WARM_NGRAM}"
   local opt_fast="0"
   local explicit_quant="0"
   local explicit_effort="0"
-  local explicit_mtp="0"
+  local explicit_spec="0"
   local opt_public="0"
   local opt_api_key=""
   local opt_no_auth="0"
@@ -1060,8 +1123,11 @@ cmd_start() {
       --no-kv-q8)         opt_kv_type="f16"; shift ;;
       --no-fa)            opt_fa="off"; shift ;;
       --fa)               opt_fa="on"; shift ;;
-      --mtp)              opt_mtp="1"; explicit_mtp="1"; shift ;;
-      --no-mtp)           opt_mtp="0"; explicit_mtp="1"; shift ;;
+      --spec)             opt_spec="${2:-}"; explicit_spec="1"; shift 2 ;;
+      --spec-n-max)       opt_spec_n_max="${2:-}"; shift 2 ;;
+      --dflash2)          opt_spec="dflash2"; explicit_spec="1"; shift ;;
+      --mtp)              opt_spec="mtp"; explicit_spec="1"; shift ;;
+      --no-mtp|--no-spec) opt_spec="off"; explicit_spec="1"; shift ;;
       --fast)             opt_fast="1"; shift ;;
       --warm-ngram)       opt_warm_ngram="1"; shift ;;
       --no-warm-ngram)    opt_warm_ngram="0"; shift ;;
@@ -1098,9 +1164,6 @@ cmd_start() {
     fi
     if [[ "${explicit_effort}" == "0" ]]; then
       opt_effort="low"
-    fi
-    if [[ "${explicit_mtp}" == "0" ]]; then
-      opt_mtp="1"
     fi
   fi
 
@@ -1149,12 +1212,39 @@ cmd_start() {
     *) die "Invalid --effort '${opt_effort}'. Choose: high | xhigh | low | off" ;;
   esac
 
+  case "${opt_spec}" in
+    auto|dflash2|mtp|off) ;;
+    *) die "Invalid --spec '${opt_spec}'. Choose: auto | dflash2 | mtp | off" ;;
+  esac
+
+  if [[ -n "${opt_spec_n_max}" ]]; then
+    if [[ ! "${opt_spec_n_max}" =~ ^[0-9]+$ ]] || (( opt_spec_n_max < 1 || opt_spec_n_max > 16 )); then
+      die "Invalid --spec-n-max '${opt_spec_n_max}'. Must be an integer between 1 and 16."
+    fi
+  fi
+
+  local resolved_spec="${opt_spec}"
+  if [[ "${resolved_spec}" == "auto" ]]; then
+    resolved_spec="$(recommend_spec_for_vram "${vtot}")"
+  fi
+
+  local resolved_spec_n_max="0"
+  case "${resolved_spec}" in
+    dflash2) resolved_spec_n_max="${opt_spec_n_max:-7}" ;;
+    mtp)     resolved_spec_n_max="${opt_spec_n_max:-3}" ;;
+    off)     resolved_spec_n_max="0" ;;
+  esac
+
   local s1_path="${MODEL_DIR}/$(quant_filename "${opt_quant}")"
   local s2_link="${MODEL_DIR}/$(quant_shard2_linkname "${opt_quant}")"
+  local df_path="${MODEL_DIR}/${DFLASH2_REL}"
   [[ -f "${s1_path}" ]] || die "Shard 1 not found: ${s1_path}. Run: qwen4ctl setup --quant ${opt_quant}"
   if [[ ! -e "${s2_link}" ]]; then
     ensure_shard2_symlink "${opt_quant}" "${MODEL_DIR}" || \
       die "Shared Shard 2 not found at ${MODEL_DIR}/${NGRAM_REL}. Run: qwen4ctl setup --quant ${opt_quant}"
+  fi
+  if [[ "${resolved_spec}" == "dflash2" && "$(file_size_bytes "${df_path}")" != "${DFLASH2_EXPECTED_BYTES}" ]]; then
+    ensure_hf_file "${DFLASH2_REPO_ID}" "${DFLASH2_REL}" "${DFLASH2_EXPECTED_BYTES}" "DFlash2 drafter (Q8_0)" "${HF_TOKEN:-}"
   fi
 
   # API key protection for public tunnel
@@ -1171,6 +1261,8 @@ RT_PORT=$(printf '%q' "${opt_port}")
 RT_QUANT=$(printf '%q' "${opt_quant}")
 RT_CTX_SIZE=$(printf '%q' "${opt_ctx}")
 RT_EFFORT=$(printf '%q' "${opt_effort}")
+RT_SPEC=$(printf '%q' "${resolved_spec}")
+RT_SPEC_N_MAX=$(printf '%q' "${resolved_spec_n_max}")
 EOF
   chmod 600 "${RUNTIME_FILE}"
   umask 022
@@ -1191,7 +1283,8 @@ EOF
   BATCH_SIZE="${opt_batch}"
   UBATCH_SIZE="${opt_ubatch}"
   THREADS="${opt_threads}"
-  MTP="${opt_mtp}"
+  SPEC_MODE="${opt_spec}"
+  SPEC_N_MAX="${opt_spec_n_max}"
   WARM_NGRAM="${opt_warm_ngram}"
   save_config
 
@@ -1225,9 +1318,16 @@ EOF
       ;;
   esac
 
-  if [[ "${opt_mtp}" == "1" ]]; then
-    args+=(--spec-type draft-mtp --spec-draft-n-max 3)
-  fi
+  case "${resolved_spec}" in
+    dflash2)
+      args+=(-md "${df_path}" -ngld "${opt_ngl}" --spec-type draft-dflash2 --spec-draft-n-max "${resolved_spec_n_max}")
+      ;;
+    mtp)
+      args+=(--spec-type draft-mtp --spec-draft-n-max "${resolved_spec_n_max}")
+      ;;
+    off)
+      ;;
+  esac
 
   if [[ -n "${opt_api_key}" ]]; then
     args+=(--api-key "${opt_api_key}")
@@ -1258,7 +1358,7 @@ EOF
   : > "${SERVER_LOG}"
   local resolved_fa="${opt_fa}"
   [[ "${resolved_kv_type}" == "q4_0" || "${resolved_kv_type}" == "q8_0" ]] && resolved_fa="on"
-  info "Launching llama-server (quant=${opt_quant}, ctx=${opt_ctx}, b=${opt_batch}, ub=${resolved_ubatch}, t=${resolved_threads}, fa=${resolved_fa}, kv=${resolved_kv_type}, effort=${opt_effort}, mtp=${opt_mtp}, port=${opt_port})..."
+  info "Launching llama-server (quant=${opt_quant}, ctx=${opt_ctx}, b=${opt_batch}, ub=${resolved_ubatch}, t=${resolved_threads}, fa=${resolved_fa}, kv=${resolved_kv_type}, effort=${opt_effort}, spec=${resolved_spec}(k=${resolved_spec_n_max}), port=${opt_port})..."
   LD_LIBRARY_PATH="${LLAMA_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     nohup "${LLAMA_SERVER}" "${args[@]}" </dev/null >>"${SERVER_LOG}" 2>&1 &
   local spid=$!
@@ -1346,7 +1446,7 @@ cmd_status() {
       health="healthy"
     fi
     printf 'Server  : RUNNING (PID %s, %s)\n' "${spid}" "${health}"
-    printf 'Model   : %s (%s, ctx=%s, effort=%s)\n' "${REPO_ID}" "${RT_QUANT}" "${RT_CTX_SIZE:-auto}" "${RT_EFFORT}"
+    printf 'Model   : %s (%s, ctx=%s, effort=%s, spec=%s)\n' "${REPO_ID}" "${RT_QUANT}" "${RT_CTX_SIZE:-auto}" "${RT_EFFORT}" "${RT_SPEC:-auto}"
     printf 'Local   : http://127.0.0.1:%s  (OpenAI: http://127.0.0.1:%s/v1)\n' "${RT_PORT}" "${RT_PORT}"
     if [[ -n "${RT_API_KEY:-}" ]]; then
       printf 'Auth    : API key enabled (%s)\n' "${RT_API_KEY}"
@@ -1522,7 +1622,7 @@ cmd_switch() {
       die "Not enough disk space for ${new_q}: ${avail_gb} GB free, need ~${need_gb} GB."
     fi
   fi
-  ensure_hf_file "${s1_rel}" "${s1_exp}" "Shard 1 (${new_q})" "${hf_token}"
+  ensure_hf_file "${REPO_ID}" "${s1_rel}" "${s1_exp}" "Shard 1 (${new_q})" "${hf_token}"
 
   ensure_shard2_symlink "${new_q}" "${MODEL_DIR}" || \
     warn "Shared Shard 2 not found yet at ${MODEL_DIR}/${NGRAM_REL}. Run 'qwen4ctl setup --quant ${new_q}'."

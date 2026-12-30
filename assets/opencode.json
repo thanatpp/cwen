@@ -5,8 +5,8 @@
       "name": "cwen — Qwen4 35B-A3B TH (Colab L4 256K)",
       "npm": "@ai-sdk/openai-compatible",
       "options": {
-        "baseURL": "http://127.0.0.1:8081/v1",
-        "apiKey": "colab-local"
+        "baseURL": "{env:CWEN_BASE_URL}/v1",
+        "apiKey": "{env:CWEN_API_KEY}"
       },
       "models": {
         "qwen4-35b-a3b-th": {

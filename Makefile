@@ -7,6 +7,7 @@ GPU      ?= L4
 TTL      ?= 60
 CTX      ?=
 KV       ?=
+SPEC     ?= auto
 FAST     ?= 0
 PUBLIC   ?= 0
 LOCAL    ?= 0
@@ -22,17 +23,18 @@ PUBLIC_FLAG := $(if $(filter 1 true yes,$(PUBLIC)),--public,)
 FAST_FLAG   := $(if $(filter 1 true yes,$(FAST)),--fast,)
 CTX_FLAG    := $(if $(strip $(CTX)),--ctx $(CTX),)
 KV_FLAG     := $(if $(strip $(KV)),--kv-type $(KV),)
+SPEC_FLAG   := $(if $(strip $(SPEC)),--spec $(SPEC),)
 LOCAL_FLAG  := $(if $(filter 1 true yes,$(LOCAL)),--local,)
 
-.PHONY: help sync install check test \
+.PHONY: help sync install install-opencode check test \
         up up-t4 connect down public \
         sessions status logs usage \
         chat repl bench claude opencode
 
 help: ## Show available commands
 	@printf 'cwen — Qwen in Colab (Qwen4-35B-A3B-TH + llama.cpp, L4/T4)\n\n'
-	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  make %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
-	@printf '\nComposable flags: GPU=L4|T4|G4|A100  CTX=262144  KV=q8_0|q4_0|f16  FAST=1  PUBLIC=1  TTL=60  LOCAL=1\n'
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  make %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@printf '\nComposable flags: GPU=L4|T4|G4|A100  CTX=262144  KV=q8_0|q4_0|f16  SPEC=auto|dflash2|mtp|off  FAST=1  PUBLIC=1  TTL=60  LOCAL=1\n'
 
 sync: ## Install dependencies with uv (.venv: colab CLI + openai)
 	uv sync
@@ -40,14 +42,17 @@ sync: ## Install dependencies with uv (.venv: colab CLI + openai)
 install: ## Symlink cwen into ~/.local/bin/cwen
 	$(CWEN) install
 
+install-opencode: ## Merge cwen provider into ~/.config/opencode/opencode.json
+	$(CWEN) install opencode -s $(SESSION)
+
 check: ## Check tools, SSH key, defaults, and Colab balance
 	$(CWEN) check
 
-up: ## Start Colab VM (flags: GPU, CTX, KV, FAST=1, PUBLIC=1, TTL)
-	$(CWEN) up -s $(SESSION) --gpu $(GPU) --ttl $(TTL) $(CTX_FLAG) $(KV_FLAG) $(FAST_FLAG) $(PUBLIC_FLAG) $(ARGS)
+up: ## Start Colab VM (flags: GPU, CTX, KV, SPEC, FAST=1, PUBLIC=1, TTL)
+	$(CWEN) up -s $(SESSION) --gpu $(GPU) --ttl $(TTL) $(CTX_FLAG) $(KV_FLAG) $(SPEC_FLAG) $(FAST_FLAG) $(PUBLIC_FLAG) $(ARGS)
 
-up-t4: ## Start T4 + --fast (overrides .env CTX/KV safely; add PUBLIC=1 if needed)
-	$(CWEN) up -s $(SESSION) --gpu T4 --fast --ctx auto --kv-type auto --ttl $(TTL) $(PUBLIC_FLAG) $(ARGS)
+up-t4: ## Start T4 + --fast (overrides .env CTX/KV/SPEC safely; add PUBLIC=1 if needed)
+	$(CWEN) up -s $(SESSION) --gpu T4 --fast --ctx auto --kv-type auto --spec auto --ttl $(TTL) $(PUBLIC_FLAG) $(ARGS)
 
 connect: ## Connect CLI to Colab Web UI (make connect URL=https://... KEY=sk-...)
 	$(CWEN) connect -s $(SESSION) "$(URL)" "$(KEY)"
